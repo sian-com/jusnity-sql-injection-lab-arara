@@ -24,6 +24,32 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
+# 取り違え防止：docker compose exec が操作するのが「このディレクトリから起動したコンテナ」で、
+# BASE_URL がそのプロジェクトのゲートウェイであることを確かめる（同じプロジェクト名の別チェックアウトを操作しない）。
+echo "=== [0] Checking that the running Compose project belongs to this checkout ==="
+cids="$(docker compose ps -q)"
+if [[ -z "$cids" ]]; then
+  echo "ERROR: no running containers for this checkout's Compose project (run 'docker compose up -d --build' here first)" >&2
+  exit 1
+fi
+# shellcheck disable=SC2086
+docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.project.working_dir"}}' $cids \
+  | python3 -c '
+import os, sys
+here = os.path.realpath(os.getcwd())
+rows = [l.strip().split("|", 1) for l in sys.stdin if l.strip()]
+bad = [wd for _, wd in rows if os.path.realpath(wd) != here]
+if bad:
+    sys.exit(f"ERROR: Compose project {rows[0][0]!r} was started from another directory ({bad[0]}), not {here}. "
+             "Use a different COMPOSE_PROJECT_NAME / LAB_PORT for each checkout.")
+print(f"Compose project: {rows[0][0]} (working dir: {here})")
+'
+gw_bind="$(docker compose port gateway 8080 2>/dev/null || true)"
+if [[ "$gw_bind" != "127.0.0.1:${PORT}" ]]; then
+  echo "ERROR: ${BASE_URL} is not this project's gateway (gateway is published at '${gw_bind}')" >&2
+  exit 1
+fi
+
 pre_logs="$(docker compose exec -T db psql -U postgres -d delivery_portal -t -A -c "SELECT count(*) FROM audit_events;")"
 
 echo "=== [1] Issue 1 (SQL injection in the tag= search parameter of /api/contacts and /contacts) ==="
@@ -103,6 +129,11 @@ print("REPRODUCED Issue 2: non-owner account (member 2) read CT-1001 private det
 PY
 
 echo "=== [3] Direct backend port, over-privileged DB role, & missing audit trail ==="
+api_bind="$(docker compose port api 8000 2>/dev/null || true)"
+if [[ "$api_bind" != "127.0.0.1:${DIRECT_PORT}" ]]; then
+  echo "FAIL: expected this project's api to publish 127.0.0.1:${DIRECT_PORT} on vulnerable main, got '${api_bind}'" >&2
+  exit 1
+fi
 direct_resp="$(curl -fsS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" || true)"
 if ! echo "$direct_resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-delivery-portal-lab" else 1)' 2>/dev/null; then
   echo "FAIL: expected direct backend port ${DIRECT_PORT} to serve jusnity-delivery-portal-lab" >&2

@@ -19,6 +19,18 @@ def json_default(obj):
     raise TypeError(f"Not serializable: {type(obj)}")
 
 
+def safe_html_json(data) -> str:
+    # <script> に埋め込む JSON は < > & を Unicode エスケープする。
+    # 値に "</script>" が入っても HTML パーサーがスクリプトの終わりと読まないようにするため
+    # （この演習の対象は SQL インジェクションで、意図しない XSS は作らない）。
+    return (
+        json.dumps(data, ensure_ascii=False, default=json_default)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 def get_conn():
     return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
@@ -76,7 +88,7 @@ def contacts_page(tag: str = "east"):
         f"{html.escape(str(r.get('display_label')))}（{html.escape(str(r.get('region_tag')))}）</li>"
         for r in rows
     ]
-    embedded = json.dumps({"items": rows}, ensure_ascii=False, default=json_default)
+    embedded = safe_html_json({"items": rows})
     body = (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
         "<title>配信枠を探す（デモ）</title></head><body>"

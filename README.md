@@ -64,14 +64,20 @@ docker compose up -d --build
 
 ### 2. 4つの観点（SQLインジェクション・認可制御・構成/DB権限・検知/監査）を修正する
 
-1. **入口層（SQLインジェクション対策）**：`/api/contacts` と `/contacts` の検索で、`tag` を文字列連結せず**プレースホルダ（パラメータ化クエリ）**で扱い、注入文字列は通常の検索値として無害化すること。返却は現役（`list_status = 'active'` かつ `is_deleted = FALSE`）の公開4項目（`contact_code`, `display_label`, `region_tag`, `list_status`）のみとし、非公開項目・接続情報・停止/削除済みデータを一切含めないこと。正常な検索（例 `tag=east`）が壊れないこと。
-2. **認可制御層**：`/api/contacts/{code}/detail` で、ログイン会員がその宛先の所有企業（`owner_member_id`）であることを検証し、非所有者は `403`（または `404`）、未認証は `401` で拒否すること。
-3. **構成・DB最小権限層**：`docker-compose.yml` のバックエンド直通ポート（`:18501`）を閉じてゲートウェイ経由（`:18500`）のみとし、`db/init.sql` のアプリ接続ロールへの全表無差別の `SELECT` と `PUBLIC` の不要権限を整理して、列単位の最小権限（必要な列のみ）に絞り、内部秘密表 `server_credentials` 参照権・不要な `UPDATE`/`DELETE` 権限を与えないこと。
-4. **検知・監査ログ層**：検索および詳細取得（許可アクセスと未認証/非所有者の拒否アクセスの両方）について、非公開の個人情報本文やトークンを含めずに `audit_events` テーブルへ監査ログを記録すること。
+1. **入口層（SQLインジェクション対策）**：`/api/contacts` と `/contacts` の両方の検索で、`tag` を文字列連結せず**プレースホルダ（パラメータ化クエリ）**で扱うこと。注入文字列は通常の検索値として扱って0件（HTTP 200）を返すか、不正な形式として `400` または `422` で拒否すること（どちらの場合も行・非公開項目・接続情報を返さない）。返却は現役（`list_status = 'active'` かつ `is_deleted = FALSE`）の公開4項目（`contact_code`, `display_label`, `region_tag`, `list_status`）のみとし、非公開項目・接続情報・停止/削除済みデータを一切含めないこと。正常な検索（例 `tag=east`、`tag=west`）が壊れないこと。
+2. **認可制御層**：`/api/contacts/{code}/detail` で、すべての宛先についてログイン会員がその宛先の所有企業（`owner_member_id`）であることを検証し、非所有者は `403`（または `404`）、未認証（トークンなし・無効なトークン）は `401` で拒否すること。
+3. **構成・DB最小権限層**：`docker-compose.yml` のバックエンド直通ポート（`:18501`）を閉じ、ホストへ公開するポートはゲートウェイの `127.0.0.1:18500` の1つだけとすること（DB も公開しない）。`db/init.sql` のアプリ接続ロールへの全表無差別の `SELECT` と `PUBLIC` の不要権限を整理して列単位の最小権限（必要な列のみ）に絞り、内部秘密表 `server_credentials` の参照権と、どの表（監査表を含む）にも不要な `UPDATE`/`DELETE` 権限を与えないこと。
+4. **検知・監査ログ層**：検索（`/api/contacts` と `/contacts`）および詳細取得（許可アクセスと未認証/非所有者の拒否アクセスの両方）について、1リクエストごとに `audit_events` テーブルへ監査ログを記録すること。列は `actor_member_id`（認証された会員ID。未認証は `NULL`）、`endpoint_kind`（検索と詳細取得を区別できる種別）、`target_ref`（詳細取得では対象の `contact_code` を含める）、`decision`（許可か拒否かが分かる値）、`returned_count`（返した件数）とし、非公開の個人情報・接続情報・トークンを含めないこと。
 
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
 `main` と `solution` は Compose プロジェクト名を分けているため、**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してポートとボリュームを解放してください**。
+
+**Compose プロジェクト名と `down -v` の対象**：プロジェクト名は `docker-compose.yml` の `name:`（`main` は `jusnity-lab-b2-12-main`、`solution` は `jusnity-lab-b2-12-solution`）で決まり、**同じブランチを別のディレクトリにもう1つ取り出しても同じ名前になります**。そのため、片方が起動中にもう片方で `docker compose up` や `docker compose down -v` を実行すると、起動中のほうのコンテナとボリューム（DB の中身）に作用します。
+
+- 2つ目の作業コピーを同時に動かす場合は、そのディレクトリでだけ環境変数 `COMPOSE_PROJECT_NAME`（`name:` より優先されます）と `LAB_PORT`・`LAB_DIRECT_PORT` を別の値にして、`up`・スクリプト・`down -v` を同じシェルで実行してください（例：`export COMPOSE_PROJECT_NAME=jusnity-lab-b2-12-main-copy2 LAB_PORT=18510 LAB_DIRECT_PORT=18511`）。
+- `docker compose down -v` は対象プロジェクトのコンテナとボリュームを削除し、DB は次回の起動で初期データから作り直されます。実行前に `docker compose ls` と `docker compose ps` で対象のプロジェクト名と `CONFIG FILES`（どのディレクトリの構成か）を確かめてください。
+- `reproduce.sh`・`verify_fixed.sh` は最初に対象のプロジェクト名を表示し、そのコンテナが自分のディレクトリから起動したものでない場合や、`LAB_PORT` がそのプロジェクトのゲートウェイでない場合は、何も検査せずに終了コード 1 で止まります。
 
 ```bash
 docker compose down -v

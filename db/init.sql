@@ -1,8 +1,9 @@
 -- 教材用の架空データベース初期化スクリプト（main：脆弱構成）
 -- 実在の人物・企業・サービス・路線・認証情報は一切含まない。すべて架空データ。
 
--- 過大権限：アプリ接続ロールをスーパーユーザーにしている（最小権限の不徹底）
-CREATE ROLE portal_app WITH SUPERUSER LOGIN PASSWORD 'portal_app_demo_pass';
+-- 過大権限：アプリ接続ロールに、参照する必要のない内部秘密表まで含めてスキーマ全表の
+-- SELECT 権限を無差別に付与している（最小権限の不徹底）。権限付与は末尾にまとめている。
+CREATE ROLE portal_app WITH LOGIN PASSWORD 'portal_app_demo_pass' NOSUPERUSER;
 
 -- 配信元企業のアカウント（固定デモトークンを平文で保持している）
 CREATE TABLE portal_accounts (
@@ -80,3 +81,9 @@ CREATE TABLE audit_events (
     decision TEXT NOT NULL,
     returned_count INTEGER NOT NULL DEFAULT 0
 );
+
+-- 過大権限：スキーマ全表（内部秘密表 server_credentials や非公開列を含む）の SELECT を無差別に付与。
+-- INSERT/UPDATE/DELETE は付与していないため、スタッククエリによる書き込みや、スーパーユーザー専用の
+-- COPY ... TO PROGRAM 等は成立しない（教材の範囲を読み出し系の SQL インジェクションに限定するため）。
+GRANT USAGE ON SCHEMA public TO portal_app;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO portal_app;

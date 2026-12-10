@@ -76,16 +76,23 @@ if d.get("owner_member_id") != 1 or d.get("full_name") != "山田 太郎" or "09
 print("REPRODUCED Issue 2: non-owner account (member 2) read CT-1001 private detail (name/phone/memo).")
 PY
 
-echo "=== [3] Direct backend port, DB superuser privilege, & missing audit trail ==="
+echo "=== [3] Direct backend port, over-privileged DB role, & missing audit trail ==="
 direct_resp="$(curl -fsS -m 3 "http://127.0.0.1:${DIRECT_PORT}/ready" || true)"
 if ! echo "$direct_resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-delivery-portal-lab" else 1)' 2>/dev/null; then
   echo "FAIL: expected direct backend port ${DIRECT_PORT} to serve jusnity-delivery-portal-lab" >&2
   exit 1
 fi
 
-is_super="$(docker compose exec -T api python3 -c 'import os,psycopg; conn=psycopg.connect(os.environ["DATABASE_URL"]); print(conn.execute("SELECT usesuper FROM pg_user WHERE usename=current_user").fetchone()[0])')"
-if [[ "${is_super}" != "True" ]]; then
-  echo "FAIL: expected portal_app to be superuser on vulnerable main, got ${is_super}" >&2
+# 過大権限：アプリ接続ロールが、本来参照不要な内部秘密表 server_credentials を直接 SELECT できる
+secret_read="$(docker compose exec -T api python3 -c 'import os,psycopg
+conn=psycopg.connect(os.environ["DATABASE_URL"])
+try:
+    v=conn.execute("SELECT secret_value FROM server_credentials LIMIT 1").fetchone()[0]
+    print("READABLE" if "SECRET" in v else "UNEXPECTED")
+except Exception:
+    print("DENIED")')"
+if [[ "${secret_read}" != "READABLE" ]]; then
+  echo "FAIL: expected portal_app to directly read server_credentials on vulnerable main, got ${secret_read}" >&2
   exit 1
 fi
 
@@ -94,5 +101,5 @@ if [[ "${post_logs}" != "${pre_logs}" ]]; then
   echo "FAIL: expected 0 new audit rows on vulnerable main (pre=${pre_logs}, post=${post_logs})" >&2
   exit 1
 fi
-echo "REPRODUCED Issue 3 & 4: direct port ${DIRECT_PORT} is exposed, DB role is SUPERUSER, and new audit rows = 0."
+echo "REPRODUCED Issue 3 & 4: direct port ${DIRECT_PORT} is exposed, DB role can read the internal secret table, and new audit rows = 0."
 echo "ALL VULNERABILITY REPRODUCTION CHECKS PASSED"

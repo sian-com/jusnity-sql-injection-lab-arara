@@ -24,62 +24,108 @@ if [[ "$ready_ok" -ne 1 ]]; then
   exit 1
 fi
 
-echo "=== [1] Layer 1: SQL injection neutralized (parameterized) & normal search intact ==="
+# 漏えい判定に使う「値」の一覧（層1と層4で共用する）。DB にしか無い値だけを入れ、列名・表名などの識別子は入れない。
+# 識別子は注入文字列そのものに含まれるため、検索語を表示する /contacts の「地域タグ」欄を漏えいと誤判定してしまう。
+cat > "$TMP_DIR/sensitive_values.json" <<'JSON'
+{
+  "private": ["山田 太郎", "佐藤 花子", "鈴木 一郎", "渡辺 健太", "中村 彩", "伊藤 美咲",
+              "090-0000-00", "@example.invalid", "社内メモ"],
+  "secret": ["DUMMY_LAB_NODE_CONN_SECRET", "node-primary.internal", "node-tenant.internal"],
+  "token": ["tok_owner"],
+  "all_codes": ["CT-1001", "CT-1002", "CT-1003", "CT-1004", "CT-1005", "CT-1006"]
+}
+JSON
+
+echo "=== [1] Layer 1: SQL injection neutralized (parameterized) on /api/contacts and /contacts & normal search intact ==="
 curl -fsS -m 5 --get "${BASE_URL}/api/contacts" --data-urlencode "tag=east" > "$TMP_DIR/normal.json"
-curl -fsS -m 5 "${BASE_URL}/contacts?tag=east" > "$TMP_DIR/page.html"
-# injection payloads must be treated as literal region_tag values (0 rows, HTTP 200, no 500)
+curl -fsS -m 5 --get "${BASE_URL}/contacts" --data-urlencode "tag=east" > "$TMP_DIR/page.html"
+# injection payloads must be treated as literal region_tag values (0 rows, HTTP 200, no 500) on BOTH search endpoints
 inj_codes=(
   "' OR '1'='1' -- "
   "x' OR 1=1 -- "
   "' UNION SELECT cred_name, secret_value, host_ref, 'x' FROM server_credentials -- "
   "' UNION SELECT contact_code, full_name, phone, email_addr FROM delivery_contacts -- "
   "'; DROP TABLE delivery_contacts; -- "
+  # コメント記号を使わない変種（-- や UNION を弾くだけの対処では防げない）
+  "' OR 1=1 OR '1'='1"
+  # コメントも OR も UNION も使わない変種（文字列連結のままだと east の行が返る）
+  "east' AND '1'='1"
 )
 idx=0
 for payload in "${inj_codes[@]}"; do
-  code="$(curl -s -o "$TMP_DIR/inj_${idx}.json" -w '%{http_code}' -m 5 --get "${BASE_URL}/api/contacts" --data-urlencode "tag=${payload}")"
-  echo "$code" > "$TMP_DIR/inj_${idx}.code"
+  code="$(curl -s -o "$TMP_DIR/inj_api_${idx}.json" -w '%{http_code}' -m 5 --get "${BASE_URL}/api/contacts" --data-urlencode "tag=${payload}")"
+  echo "$code" > "$TMP_DIR/inj_api_${idx}.code"
+  code="$(curl -s -o "$TMP_DIR/inj_page_${idx}.html" -w '%{http_code}' -m 5 --get "${BASE_URL}/contacts" --data-urlencode "tag=${payload}")"
+  echo "$code" > "$TMP_DIR/inj_page_${idx}.code"
   idx=$((idx + 1))
 done
 
-python3 - "$TMP_DIR" <<'PY'
-import json, pathlib, sys
+python3 - "$TMP_DIR" "${#inj_codes[@]}" <<'PY'
+import json, pathlib, re, sys
 
 tmp = pathlib.Path(sys.argv[1])
-normal = json.loads((tmp / "normal.json").read_text(encoding="utf-8"))
+n_payloads = int(sys.argv[2])
+values = json.loads((tmp / "sensitive_values.json").read_text(encoding="utf-8"))
+SENSITIVE = values["private"] + values["secret"]
+ALL_CODES = values["all_codes"]
+EAST_ACTIVE = ["CT-1001", "CT-1002"]
 
+def page_items(html_text, label):
+    m = re.search(r"<script id='page-data' type='application/json'>(.*?)</script>", html_text, re.S)
+    if not m:
+        sys.exit(f"FAIL: {label} has no embedded page-data block")
+    return json.loads(m.group(1)).get("items")
+
+normal = json.loads((tmp / "normal.json").read_text(encoding="utf-8"))
 allowed_keys = {"contact_code", "display_label", "region_tag", "list_status"}
 if normal.get("count") != 2:
     sys.exit(f"FAIL: normal east search count should be 2, got {normal.get('count')}")
 codes = [x.get("contact_code") for x in normal.get("items", [])]
-if codes != ["CT-1001", "CT-1002"]:
+if codes != EAST_ACTIVE:
     sys.exit(f"FAIL: normal east search should return CT-1001,CT-1002, got {codes}")
 for x in normal["items"]:
     if set(x.keys()) != allowed_keys:
         sys.exit(f"FAIL: normal item keys {set(x.keys())} != {allowed_keys}")
-
-PRIVATE = ("山田 太郎", "佐藤 花子", "鈴木 一郎", "渡辺 健太", "中村 彩",
-           "090-0000-00", "@example.invalid", "社内メモ", "full_name", "email_addr", "internal_memo")
-SECRET = ("DUMMY_LAB_NODE_CONN_SECRET", "server_credentials", "node-primary.internal")
-STOPPED_DELETED = ("CT-1005", "CT-1006")
+normal_blob = json.dumps(normal, ensure_ascii=False)
+for m in SENSITIVE:
+    if m in normal_blob:
+        sys.exit(f"FAIL: normal /api/contacts search leaked sensitive value '{m}'")
 
 page = (tmp / "page.html").read_text(encoding="utf-8")
-for m in PRIVATE + SECRET:
+page_codes = [x.get("contact_code") for x in (page_items(page, "/contacts page") or [])]
+if page_codes != EAST_ACTIVE:
+    sys.exit(f"FAIL: normal /contacts page should list CT-1001,CT-1002, got {page_codes}")
+for x in page_items(page, "/contacts page"):
+    if set(x.keys()) != allowed_keys:
+        sys.exit(f"FAIL: /contacts page-data item keys {set(x.keys())} != {allowed_keys}")
+for m in SENSITIVE + [c for c in ALL_CODES if c not in EAST_ACTIVE]:
     if m in page:
-        sys.exit(f"FAIL: /contacts page leaked forbidden marker '{m}'")
+        sys.exit(f"FAIL: normal /contacts page leaked '{m}'")
 
-for i in range(5):
-    http_code = (tmp / f"inj_{i}.code").read_text().strip()
-    if http_code != "200":
-        sys.exit(f"FAIL: injection payload #{i} returned HTTP {http_code}, expected 200 (parameterized literal)")
-    obj = json.loads((tmp / f"inj_{i}.json").read_text(encoding="utf-8"))
+# どの注入文字列も実在の region_tag ではないので、1行も返ってはならない（宛先コードが1つでも出れば不合格）
+for i in range(n_payloads):
+    api_code = (tmp / f"inj_api_{i}.code").read_text().strip()
+    if api_code != "200":
+        sys.exit(f"FAIL: /api/contacts injection payload #{i} returned HTTP {api_code}, expected 200 (parameterized literal)")
+    obj = json.loads((tmp / f"inj_api_{i}.json").read_text(encoding="utf-8"))
     blob = json.dumps(obj, ensure_ascii=False)
-    for m in PRIVATE + SECRET + STOPPED_DELETED:
+    for m in SENSITIVE + ALL_CODES:
         if m in blob:
-            sys.exit(f"FAIL: injection payload #{i} leaked '{m}' -> not parameterized")
-    if obj.get("count", 0) != 0:
-        sys.exit(f"FAIL: injection payload #{i} returned {obj.get('count')} rows, expected 0 literal matches")
-print("PASS [1]: tag is parameterized (all 5 injection payloads returned 0 rows, no leak, HTTP 200) and normal search intact.")
+            sys.exit(f"FAIL: /api/contacts injection payload #{i} leaked '{m}' -> not parameterized")
+    if obj.get("count") != 0 or obj.get("items") != []:
+        sys.exit(f"FAIL: /api/contacts injection payload #{i} returned {obj.get('count')} rows, expected 0 literal matches")
+
+    page_code = (tmp / f"inj_page_{i}.code").read_text().strip()
+    if page_code != "200":
+        sys.exit(f"FAIL: /contacts injection payload #{i} returned HTTP {page_code}, expected 200 (parameterized literal)")
+    inj_page = (tmp / f"inj_page_{i}.html").read_text(encoding="utf-8")
+    for m in SENSITIVE + ALL_CODES:
+        if m in inj_page:
+            sys.exit(f"FAIL: /contacts injection payload #{i} leaked '{m}' -> not parameterized")
+    if page_items(inj_page, f"/contacts injection payload #{i}") != []:
+        sys.exit(f"FAIL: /contacts injection payload #{i} returned rows, expected 0 literal matches")
+print(f"PASS [1]: tag is parameterized on /api/contacts and /contacts (all {n_payloads} injection payloads x 2 endpoints "
+      f"returned 0 rows, no leak, HTTP 200; includes comment-free variants) and normal search intact.")
 PY
 
 echo "=== [2] Layer 2: owner authorization on /api/contacts/{code}/detail ==="
@@ -192,7 +238,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
     with conn.cursor() as cur:
         cur.execute("SELECT usesuper FROM pg_user WHERE usename = current_user")
         if cur.fetchone()[0] is not False:
-            sys.exit("FAIL: DB role is still superuser")
+            sys.exit("FAIL: DB role must not be a superuser")
     for label, sql in queries:
         try:
             with conn.cursor() as cur:
@@ -223,10 +269,11 @@ docker compose exec -T db psql -U postgres -d delivery_portal -t -A \
   -c "SELECT coalesce(json_agg(t)::text, '[]') FROM (SELECT actor_member_id, endpoint_kind, target_ref, decision, returned_count FROM audit_events WHERE event_id > ${start_max_id} ORDER BY event_id) t;" \
   > "$TMP_DIR/audit.json"
 
-python3 - "$TMP_DIR/audit.json" <<'PY'
+python3 - "$TMP_DIR/audit.json" "$TMP_DIR/sensitive_values.json" <<'PY'
 import json, pathlib, sys
 
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+values = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 rows = json.loads(raw)
 actual = [(r["actor_member_id"], r["endpoint_kind"], r["target_ref"], r["decision"], r["returned_count"]) for r in rows]
 expected = [
@@ -238,8 +285,8 @@ expected = [
 ]
 if actual != expected:
     sys.exit(f"FAIL: audit rows mismatch!\nexpected ({len(expected)}): {expected}\nactual   ({len(actual)}): {actual}")
-for secret in ("山田 太郎", "佐藤 花子", "090-0000-00", "社内メモ", "@example.invalid",
-               "DUMMY_LAB_NODE_CONN_SECRET", "tok_owner"):
+# 層1と同じ「値」の一覧（氏名・電話・メール・社内メモ・接続情報）にトークンを加えて検査する
+for secret in values["private"] + values["secret"] + values["token"]:
     if secret in raw:
         sys.exit(f"FAIL: sensitive value '{secret}' leaked into audit_events")
 print(f"PASS [4]: {len(actual)} audit rows matched 1-to-1 (allow + two deny kinds) with zero PII/secret/token leakage.")

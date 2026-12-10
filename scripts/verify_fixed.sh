@@ -138,6 +138,10 @@ def ports(cid):
     out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Ports}}", cid], text=True)
     return json.loads(out)
 
+def networks(cid):
+    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)
+    return set(json.loads(out).keys())
+
 if any(v for v in ports(api_cid).values()):
     sys.exit(f"FAIL: api has published host ports: {ports(api_cid)}")
 if any(v for v in ports(db_cid).values()):
@@ -145,6 +149,20 @@ if any(v for v in ports(db_cid).values()):
 gw_8080 = ports(gw_cid).get("8080/tcp") or []
 if len(gw_8080) != 1 or gw_8080[0].get("HostIp") != "127.0.0.1" or gw_8080[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway binding is not strictly 127.0.0.1:{port}: {ports(gw_cid)}")
+
+# ネットワーク分離の実測：db は internal な backend ネットワークのみに接続し、gateway は backend に接続しない
+db_nets, api_nets, gw_nets = networks(db_cid), networks(api_cid), networks(gw_cid)
+backend = [n for n in db_nets if n.endswith("_backend")]
+if len(backend) != 1 or len(db_nets) != 1:
+    sys.exit(f"FAIL: db must be attached only to the backend network, got {db_nets}")
+bnet = backend[0]
+internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", bnet], text=True).strip()
+if internal != "true":
+    sys.exit(f"FAIL: backend network {bnet} is not internal (Internal={internal})")
+if bnet in gw_nets:
+    sys.exit(f"FAIL: gateway must not be attached to the internal backend network")
+if bnet not in api_nets:
+    sys.exit(f"FAIL: api must reach db via the backend network")
 PY
 
 # direct backend port must be closed on the host
@@ -189,7 +207,7 @@ with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as conn:
                 pass
             if exc.sqlstate != "42501":
                 sys.exit(f"FAIL: {label} failed with sqlstate={exc.sqlstate}, expected 42501")
-print("PASS [3]: host bindings 127.0.0.1-only, direct port closed, PID 1 non-root, and 6 unauthorized DB operations denied with 42501.")
+print("PASS [3]: host bindings 127.0.0.1-only, direct port closed, backend network internal (db isolated), PID 1 non-root, and 6 unauthorized DB operations denied with 42501.")
 PY
 
 echo "=== [4] Layer 4: audit trail records allow + deny without PII/secret/token ==="

@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import os
+import re
 from datetime import date, datetime
 from typing import Optional
 
@@ -14,6 +15,9 @@ from pydantic import BaseModel, ConfigDict
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 logger = logging.getLogger("portal_app")
+# 宛先コードの形式（架空データは CT- と4桁の数字）。形式に合わない値は DB に問い合わせず、
+# 監査にも要求の文字列を残さない（パスに紛れたトークンや個人情報をそのまま記録しないため）。
+CONTACT_CODE_RE = re.compile(r"CT-[0-9]{4}")
 app = FastAPI(title="Delivery List Portal Demo", docs_url=None, redoc_url=None, openapi_url=None)
 
 
@@ -144,13 +148,18 @@ def contacts_page(tag: str = "east"):
 @app.get("/api/contacts/{contact_code}/detail")
 def contact_detail(contact_code: str, response: Response, authorization: Optional[str] = Header(default=None)):
     response.headers["Cache-Control"] = "no-store"
-    ref = f"contact:{contact_code}"
+    code_ok = CONTACT_CODE_RE.fullmatch(contact_code) is not None
+    ref = f"contact:{contact_code}" if code_ok else "contact:invalid_format"
     with get_conn() as conn:
         member = authenticate(conn, authorization)
         if not member:
             record_audit(conn, None, "api_contact_detail", ref, "denied_unauthenticated", 0)
             raise HTTPException(status_code=401, detail="authentication_required", headers={"Cache-Control": "no-store"})
         mid = member["member_id"]
+        if not code_ok:
+            # 形式に合わない値は非存在と同じ 403 で拒否する（存在の有無を区別させない）
+            record_audit(conn, mid, "api_contact_detail", ref, "denied_forbidden", 0)
+            raise HTTPException(status_code=403, detail="forbidden_or_not_owner", headers={"Cache-Control": "no-store"})
         with conn.cursor() as cur:
             cur.execute(
                 """

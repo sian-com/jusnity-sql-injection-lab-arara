@@ -1,16 +1,34 @@
+import hashlib
 import html
 import json
+import logging
 import os
 from datetime import date, datetime
 from typing import Optional
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, ConfigDict
 
 DATABASE_URL = os.environ["DATABASE_URL"]
+logger = logging.getLogger("portal_app")
 app = FastAPI(title="Delivery List Portal Demo", docs_url=None, redoc_url=None, openapi_url=None)
+
+
+class PublicContactOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    contact_code: str
+    display_label: str
+    region_tag: str
+    list_status: str
+
+
+@app.exception_handler(psycopg.Error)
+async def handle_db_error(_request: Request, exc: psycopg.Error):
+    logger.error("Database operation error: sqlstate=%s", getattr(exc, "sqlstate", "unknown"))
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"})
 
 
 def json_default(obj):
@@ -19,64 +37,98 @@ def json_default(obj):
     raise TypeError(f"Not serializable: {type(obj)}")
 
 
+def safe_html_json(data) -> str:
+    return (
+        json.dumps(data, ensure_ascii=False, default=json_default)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+    )
+
+
 def get_conn():
     return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
-def authenticate(authorization: Optional[str]) -> dict:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="authentication_required")
-    presented = authorization.removeprefix("Bearer ").strip()
-    with get_conn() as conn, conn.cursor() as cur:
+def record_audit(
+    conn: psycopg.Connection,
+    actor_member_id: Optional[int],
+    endpoint_kind: str,
+    target_ref: str,
+    decision: str,
+    returned_count: int,
+) -> None:
+    with conn.cursor() as cur:
         cur.execute(
-            "SELECT member_id, account_kind, org_label, contact_name FROM portal_accounts WHERE api_token = %s",
-            (presented,),
+            """
+            INSERT INTO audit_events (actor_member_id, endpoint_kind, target_ref, decision, returned_count)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (actor_member_id, endpoint_kind, target_ref[:160], decision, returned_count),
         )
-        member = cur.fetchone()
-    if not member:
-        raise HTTPException(status_code=401, detail="invalid_token")
-    return member
+    conn.commit()
+
+
+def authenticate(conn: psycopg.Connection, authorization: Optional[str]) -> Optional[dict]:
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    presented = authorization.removeprefix("Bearer ").strip()
+    if not presented or len(presented) > 128:
+        return None
+    presented_hash = hashlib.sha256(presented.encode("utf-8")).hexdigest()
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT member_id, account_kind, org_label, contact_name FROM portal_accounts WHERE api_token_sha256 = %s",
+            (presented_hash,),
+        )
+        return cur.fetchone()
+
+
+def fetch_public_contacts(conn: psycopg.Connection, tag: str) -> list[dict]:
+    # プレースホルダ（パラメータ化クエリ）で tag を扱う。注入文字列は通常の検索値として無害化される。
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT contact_code, display_label, region_tag, list_status
+            FROM delivery_contacts
+            WHERE region_tag = %s AND list_status = 'active' AND is_deleted = FALSE
+            ORDER BY contact_code
+            """,
+            (tag,),
+        )
+        rows = cur.fetchall()
+    return [PublicContactOut(**r).model_dump() for r in rows]
 
 
 @app.get("/ready")
 def ready():
     with get_conn() as conn, conn.cursor() as cur:
-        cur.execute("SELECT count(*) AS cnt FROM delivery_contacts")
+        cur.execute("SELECT count(*) AS cnt FROM delivery_contacts WHERE is_deleted = FALSE AND list_status = 'active'")
         cnt = cur.fetchone()["cnt"]
-    return {"status": "ok", "service": "jusnity-delivery-portal-lab", "variant": "vulnerable-main", "contacts_seeded": cnt}
-
-
-def vulnerable_search(tag: str) -> list[dict]:
-    # 脆弱性（SQLインジェクション）：
-    # 検索条件 tag を文字列連結でそのまま SQL に埋め込んでいる。
-    # プレースホルダを使っていないため、WHERE 句の改変・UNION による他テーブルの読み出しが成立する。
-    sql = (
-        "SELECT contact_code, display_label, region_tag, list_status "
-        "FROM delivery_contacts "
-        "WHERE region_tag = '" + tag + "' AND list_status = 'active' AND is_deleted = FALSE "
-        "ORDER BY contact_code"
-    )
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(sql)
-        return cur.fetchall()
+    return {"status": "ok", "service": "jusnity-delivery-portal-lab", "variant": "hardened-solution", "active_contacts": cnt}
 
 
 @app.get("/api/contacts")
 def api_contacts(tag: str = ""):
-    # 監査ログも記録していない。
-    rows = vulnerable_search(tag)
-    return {"count": len(rows), "items": rows}
+    with get_conn() as conn:
+        items = fetch_public_contacts(conn, tag)
+        codes_ref = ",".join(x["contact_code"] for x in items) or "none"
+        record_audit(conn, None, "api_contacts_search", f"search:{codes_ref}", "allowed", len(items))
+    return {"count": len(items), "items": items}
 
 
 @app.get("/contacts", response_class=HTMLResponse)
 def contacts_page(tag: str = "east"):
-    rows = vulnerable_search(tag)
+    with get_conn() as conn:
+        items = fetch_public_contacts(conn, tag)
+        codes_ref = ",".join(x["contact_code"] for x in items) or "none"
+        record_audit(conn, None, "contacts_page", f"search:{codes_ref}", "allowed", len(items))
     cards = [
-        f"<li><strong>{html.escape(str(r.get('contact_code')))}</strong>: "
-        f"{html.escape(str(r.get('display_label')))}（{html.escape(str(r.get('region_tag')))}）</li>"
-        for r in rows
+        f"<li><strong>{html.escape(r['contact_code'])}</strong>: "
+        f"{html.escape(r['display_label'])}（{html.escape(r['region_tag'])}）</li>"
+        for r in items
     ]
-    embedded = json.dumps({"items": rows}, ensure_ascii=False, default=json_default)
+    embedded = safe_html_json({"items": items})
     body = (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'>"
         "<title>配信枠を探す（デモ）</title></head><body>"
@@ -90,22 +142,29 @@ def contacts_page(tag: str = "east"):
 
 
 @app.get("/api/contacts/{contact_code}/detail")
-def contact_detail(contact_code: str, authorization: Optional[str] = Header(default=None)):
-    # 認可制御の欠落：
-    # ログイン済み（認証）だけを確認し、その宛先リストを保有する企業（owner_member_id）かどうかを
-    # 確認せずに非公開の詳細（氏名・メール・電話・生年月日・社内メモ）を返している。
-    _member = authenticate(authorization)
-    with get_conn() as conn, conn.cursor() as cur:
-        cur.execute(
-            """
-            SELECT contact_code, display_label, region_tag, list_status, owner_member_id,
-                   full_name, email_addr, phone, birth_date, internal_memo
-            FROM delivery_contacts
-            WHERE contact_code = %s
-            """,
-            (contact_code,),
-        )
-        row = cur.fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="contact_not_found")
+def contact_detail(contact_code: str, response: Response, authorization: Optional[str] = Header(default=None)):
+    response.headers["Cache-Control"] = "no-store"
+    ref = f"contact:{contact_code}"
+    with get_conn() as conn:
+        member = authenticate(conn, authorization)
+        if not member:
+            record_audit(conn, None, "api_contact_detail", ref, "denied_unauthenticated", 0)
+            raise HTTPException(status_code=401, detail="authentication_required", headers={"Cache-Control": "no-store"})
+        mid = member["member_id"]
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT contact_code, display_label, region_tag, list_status, owner_member_id,
+                       full_name, email_addr, phone, birth_date, internal_memo
+                FROM delivery_contacts
+                WHERE contact_code = %s AND owner_member_id = %s
+                """,
+                (contact_code, mid),
+            )
+            row = cur.fetchone()
+        if not row:
+            # 非存在と非所有者を同一の 403 で拒否し、存在有無の列挙を防ぐ
+            record_audit(conn, mid, "api_contact_detail", ref, "denied_forbidden", 0)
+            raise HTTPException(status_code=403, detail="forbidden_or_not_owner", headers={"Cache-Control": "no-store"})
+        record_audit(conn, mid, "api_contact_detail", ref, "allowed", 1)
     return json.loads(json.dumps(row, ensure_ascii=False, default=json_default))
